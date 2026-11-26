@@ -198,8 +198,76 @@ refresh the archive.
 
 The current commands use local ATP data. The planned hobby deployment keeps the
 historical archive in a private Neon database and uses TennisMyLife for daily
-match updates. The remote reader, import, and daily schedule are pending.
+match updates. The historical import and opt-in Neon forecast are available.
+The daily schedule is pending.
 
 Keep the existing archive for the migration. The first milestone is to import
 it and compare the same forecast against both data sources before changing
 the CLI default. See [Data sources](DATA_SOURCES.md) for source details.
+
+### Initial PostgreSQL import
+
+Inspect the local archive with `uv run --locked tennis import-atp --preview`.
+For the remote import, install the optional client with
+`uv sync --locked --extra postgres` and set `TENNIS_DATABASE_URL` to the
+private database connection string. Keep the credential out of source control.
+Copy the connection string for the private database from the Neon console into
+`TENNIS_DATABASE_URL` in the ignored `.env` file. Preserve the connection
+parameters provided by Neon. Check connectivity, TLS, and schema creation
+privileges before running the import:
+
+```bash
+uv run --locked --extra postgres --env-file .env tennis check-atp-db
+uv run --locked --extra postgres --env-file .env tennis import-atp
+```
+
+The command creates the `atp_archive` schema, copies the initial snapshot in one
+transaction, verifies row counts and date ranges, and reports storage in bytes
+including indexes. Repeating the same import checks the existing snapshot
+without duplicating rows. The command rejects a different snapshot.
+
+### Forecast from Neon
+
+```bash
+uv run --locked --extra postgres --env-file .env tennis forecast \
+  --source neon --player-a "Carlos Alcaraz" --player-b "Jannik Sinner" \
+  --date 20261201 --best-of 3 --surface Hard
+```
+
+The database reader filters match and ranking data for the two players and
+retains original archive order. Match history uses strictly earlier tournament
+dates and rankings use dates on or before the request. The report uses the
+same saved models as the CSV path. Omit `--source neon` to use the local archive,
+or pass `--source csv` explicitly.
+
+### Compare the daily data source
+
+```bash
+uv run --locked tennis audit-tennismylife --year 2026 --verify-players
+```
+
+The audit downloads the selected ATP singles season and compares it with the
+local Sackmann import baseline. Pass `--csv PATH` to repeat the check with a
+saved download. Use `--profiles-csv PATH` to supply saved ATP profiles.
+Player verification matches source names and birthdays. Candidate counts are for review. This command does not write
+to Neon.
+
+Use `--observed-date YYYYMMDD --forecast-date YYYYMMDD` to preview the date
+rule for a saved feed. The observation day is when the particular result
+version was actually seen. Both dates must precede the forecast day.
+
+### Sync recent TennisMyLife results
+
+```bash
+uv run --locked --extra postgres --env-file .env tennis sync-tennismylife --year 2026
+uv run --locked --extra postgres --env-file .env tennis sync-tennismylife --year 2026 --apply
+```
+
+The first command previews eligible results. The second appends them to Neon
+in a separate source-version table. The job reads the historical baseline
+from Neon. Both players must have corroborated identities, and the result
+must be completed, unambiguous, and after the original archive cutoff.
+Repeat runs skip unchanged records. Updated qualifying rows keep their
+previous versions. Forecasts read the latest version observed strictly before
+the forecast day, and require the source date to precede that day as well.
+Observations use UTC dates. This command updates match results only.

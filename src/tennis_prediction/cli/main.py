@@ -1,5 +1,7 @@
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
+from os import getenv
 from subprocess import TimeoutExpired
 
 import polars as pl
@@ -84,6 +86,127 @@ def refresh_data(
     typer.echo(f"Matches: {summary.matches:,} | latest tournament: {summary.latest_match}")
     typer.echo(f"Rankings: {summary.rankings:,} | latest ranking: {summary.latest_ranking}")
     typer.echo(f"Players: {summary.players:,}")
+
+
+@app.command("audit-tennismylife")
+def audit_tennismylife_feed(
+    year: int = typer.Option(..., min=1968, max=9999),
+    csv_path: Path | None = typer.Option(None, "--csv", exists=True, dir_okay=False),
+    verify_players: bool = typer.Option(False, "--verify-players", help="Match profile birthdays."),
+    profiles_csv: Path | None = typer.Option(None, exists=True, dir_okay=False),
+    observed_date: datetime | None = typer.Option(
+        None, formats=["%Y%m%d"], help="Verified observation date of the feed, YYYYMMDD."
+    ),
+    forecast_date: datetime | None = typer.Option(
+        None, formats=["%Y%m%d"], help="Preview date eligibility for this forecast date, YYYYMMDD."
+    ),
+    data_dir: Path = typer.Option(_ATP_DATA_DIR, exists=True, file_okay=False),
+) -> None:
+    """Compare a TennisMyLife ATP singles season with the local archive baseline."""
+    from tennis_prediction.ingestion.atp.tennismylife import (
+        audit_tennismylife,
+        load_tennismylife_matches,
+        load_tennismylife_players,
+    )
+
+    try:
+        data = load_tennismylife_matches(year, csv_path)
+        profiles = load_tennismylife_players(profiles_csv) if verify_players or profiles_csv else None
+        report = audit_tennismylife(
+            data, ATPDataLoader(data_dir), year, profiles=profiles,
+            observed_date=int(observed_date.strftime("%Y%m%d")) if observed_date else None,
+            forecast_date=int(forecast_date.strftime("%Y%m%d")) if forecast_date else None,
+        )
+    except (OSError, ValueError, KeyError, pl.exceptions.PolarsError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Source matches: {report.rows:,} | dates: {report.first_date}–{report.last_date}")
+    method = "name and birth date" if profiles is not None else "name only"
+    typer.echo(f"Player mappings ({method}): {report.mapped_players:,} | unresolved: {report.unresolved_players:,}")
+    typer.echo(f"Clear overlaps: {report.overlapping_matches:,}")
+    typer.echo(f"Overlaps with different source dates: {report.overlaps_with_different_dates:,}")
+    typer.echo(f"Events with multiple source dates: {report.multidate_events:,}/{report.events:,}")
+    typer.echo(f"Ambiguous matches: {report.ambiguous_matches:,}")
+    typer.echo(f"Incomplete match identities: {report.incomplete_matches:,}")
+    typer.echo(f"Matches with unresolved players: {report.matches_with_unresolved_players:,}")
+    typer.echo(f"Post-cutoff candidates for review: {report.candidates:,}")
+    if report.date_eligible_candidates is not None:
+        typer.echo(f"Candidates meeting the date rule: {report.date_eligible_candidates:,}")
+
+
+@app.command("sync-tennismylife")
+def sync_tennismylife_feed(
+    year: int = typer.Option(..., min=1968, max=9999),
+    apply: bool = typer.Option(False, "--apply", help="Write eligible results to Neon."),
+) -> None:
+    """Preview or import corroborated completed TennisMyLife results."""
+    from tennis_prediction.ingestion.atp.tennismylife import (
+        load_tennismylife_matches, load_tennismylife_players,
+    )
+    from tennis_prediction.ingestion.atp.tennismylife_sync import sync_tennismylife
+
+    database_url = getenv("TENNIS_DATABASE_URL")
+    if not database_url:
+        raise typer.BadParameter("Set TENNIS_DATABASE_URL and use --env-file .env")
+    try:
+        report = sync_tennismylife(
+            database_url, load_tennismylife_matches(year), load_tennismylife_players(),
+            year, apply=apply,
+        )
+    except (OSError, RuntimeError, ValueError, KeyError, pl.exceptions.PolarsError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Observed UTC date: {report.observed_date}")
+    typer.echo(f"Post-cutoff candidates: {report.candidates:,} | completed and eligible: {report.ready:,}")
+    if apply:
+        typer.echo(f"Result versions inserted: {report.inserted:,} | unchanged: {report.unchanged:,}")
+    else:
+        typer.echo("Preview only. Use --apply to write the eligible results.")
+
+
+@app.command("check-atp-db")
+def check_atp_db() -> None:
+    """Check the PostgreSQL connection without writing to the database."""
+    from tennis_prediction.ingestion.atp.postgres import check_database
+
+    database_url = getenv("TENNIS_DATABASE_URL")
+    if not database_url:
+        raise typer.BadParameter("Set TENNIS_DATABASE_URL in .env and use --env-file .env")
+    try:
+        encrypted, can_create = check_database(database_url)
+    except RuntimeError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo("PostgreSQL connection successful.")
+    typer.echo(f"TLS: {'active' if encrypted else 'inactive'}")
+    typer.echo(f"Permission to create archive schema: {'yes' if can_create else 'no'}")
+
+
+@app.command("import-atp")
+def import_atp(
+    data_dir: Path = typer.Option(_ATP_DATA_DIR, exists=True, file_okay=False),
+    preview: bool = typer.Option(False, "--preview", help="Summarize the CSVs without connecting."),
+) -> None:
+    """Import the initial historical ATP snapshot into PostgreSQL."""
+    from tennis_prediction.ingestion.atp.postgres import archive_frames, import_archive, summarize_archive
+
+    database_url = getenv("TENNIS_DATABASE_URL")
+    if not preview and not database_url:
+        raise typer.BadParameter("Set TENNIS_DATABASE_URL or use --preview")
+    try:
+        frames = archive_frames(data_dir)
+        if preview:
+            tables = summarize_archive(frames)
+        else:
+            report = import_archive(frames, database_url)
+            tables = report.tables
+    except (OSError, ValueError, RuntimeError, pl.exceptions.PolarsError) as error:
+        raise typer.BadParameter(str(error)) from error
+
+    for name, summary in tables.items():
+        dates = f" | dates: {summary.first_date}–{summary.last_date}" if summary.first_date else ""
+        typer.echo(f"{name}: {summary.rows:,} rows{dates}")
+    if not preview:
+        typer.echo("Imported ATP archive." if report.imported else "Archive already imported.")
+        typer.echo(f"ATP tables and indexes: {report.relation_bytes:,} bytes")
+        typer.echo(f"Full database: {report.database_bytes:,} bytes")
 
 
 @app.command("train-winner")
@@ -387,6 +510,11 @@ def _echo_forecast_context(
     typer.echo("  Form is the win rate over up to 10 prior matches.")
 
 
+class ForecastSource(str, Enum):
+    csv = "csv"
+    neon = "neon"
+
+
 @app.command("forecast", help="Show a complete pre-match ATP forecast and historical context.")
 @app.command("predict-score")
 def predict_score(
@@ -411,7 +539,8 @@ def predict_score(
     stat_artifact: Path = typer.Option(_STAT_ARTIFACT_PATH, dir_okay=False),
     artifact_path: Path = typer.Option(_SCORE_ARTIFACT_PATH, exists=True, dir_okay=False),
     winner_artifact: Path = typer.Option(_WINNER_ARTIFACT_PATH, dir_okay=False),
-    data_dir: Path = typer.Option(_ATP_DATA_DIR, exists=True, file_okay=False),
+    data_dir: Path | None = typer.Option(None, exists=True, file_okay=False),
+    source: ForecastSource = typer.Option(ForecastSource.csv, help="Forecast data source."),
 ) -> None:
     """Predict available score and statistical markets for an ATP match."""
     try:
@@ -429,8 +558,21 @@ def predict_score(
             f"Prediction date must be after the artifact cutoff ({artifact.training_cutoff_date})",
             param_hint="--date",
         )
-    loader = ATPDataLoader(data_dir)
-    players = loader.load_players()
+    remote = None
+    if source == ForecastSource.neon:
+        from tennis_prediction.ingestion.atp.postgres import read_forecast_archive
+
+        database_url = getenv("TENNIS_DATABASE_URL")
+        if not database_url:
+            raise typer.BadParameter("Set TENNIS_DATABASE_URL and use --env-file .env")
+        try:
+            remote = read_forecast_archive(database_url, (player_a, player_b), parsed_date)
+        except RuntimeError as error:
+            raise typer.BadParameter(str(error), param_hint="--source") from error
+        players = remote.players
+    else:
+        loader = ATPDataLoader(data_dir or _ATP_DATA_DIR)
+        players = loader.load_players()
     a_id, a_name = _resolve_player(players, player_a)
     b_id, b_name = _resolve_player(players, player_b)
     if a_id == b_id:
@@ -440,8 +582,11 @@ def predict_score(
         surface = surface.strip().title()
         if surface not in {"Hard", "Clay", "Grass", "Carpet"}:
             raise typer.BadParameter("Choose Hard, Clay, Grass, or Carpet", param_hint="--surface")
-    history = loader.load_matches().filter(pl.col("winner_id") != pl.col("loser_id"))
-    rankings = loader.load_rankings()
+    if remote is None:
+        history = loader.load_matches().filter(pl.col("winner_id") != pl.col("loser_id"))
+        rankings = loader.load_rankings()
+    else:
+        history, rankings = remote.history, remote.rankings
     features = build_match_features(
         history, players, rankings, canonical_a, canonical_b,
         parsed_date, surface=surface,
@@ -543,9 +688,12 @@ def predict_score(
     typer.echo(f"Match: {a_name} vs {b_name} | best of {best_of} | {parsed_date}")
     if ctx.info_name == "forecast":
         typer.echo(f"Surface: {surface or 'unavailable'}")
-        latest_match = history.filter(pl.col("tourney_date") < parsed_date)["tourney_date"].max()
-        ranking_dates = rankings["ranking_date"].cast(pl.Int64, strict=False)
-        latest_ranking = ranking_dates.filter(ranking_dates <= parsed_date).max()
+        if remote is None:
+            latest_match = history.filter(pl.col("tourney_date") < parsed_date)["tourney_date"].max()
+            ranking_dates = rankings["ranking_date"].cast(pl.Int64, strict=False)
+            latest_ranking = ranking_dates.filter(ranking_dates <= parsed_date).max()
+        else:
+            latest_match, latest_ranking = remote.latest_match, remote.latest_ranking
         _echo_forecast_context(
             features, (a_name, b_name), a_id != canonical_a, parsed_date,
             latest_match, latest_ranking, winner_artifact,
